@@ -40,7 +40,7 @@
 ## 回归
 
 ~~~bash
-python -m unittest test_issue_enterprise test_oauth_core test_oauth_http
+python -m unittest discover -s tests -t .
 ~~~
 
 所有新增用例使用合成账号与临时目录，不读取个人账号或企业登录态，不访问真实上游。

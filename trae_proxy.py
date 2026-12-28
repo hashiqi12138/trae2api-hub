@@ -115,11 +115,30 @@ SOLO_MODEL_ALIASES = {
 }
 # Issue #20: models only reachable through the native v5/generate harness
 # HTTP transport (catalog-only in the legacy llm_utils_chat table).
+#
+# 2026-12-28 实测（21 个旧 chat 面模型 x 6 条通道的矩阵，/tmp/matrix_results.jsonl）：
+#   · legacy llm_utils_chat / agent-v3 create_agent_task：对本仓两个 CN 账号
+#     一律 403 "4011 access_rejected [U002]"（国际版账号 1001）—— 通道已废；
+#   · /api/ide/v1/llm_raw_chat：HTTP 200 但 SSE 内是 error 4001，不可用；
+#   · v5/generate：21/21 可用，且其中 18 个在 solo_agent_lite 下正常挂载
+#     客户端 MCP 工具（allowed_tool_names 含 mcp_codex_*）。
+# 所以这批模型整体改走 v5/generate；三个 lite 上游回 500 的
+# （kimi-k2.8-preview / qwen3.8-flash / deepseek-v4.1-flash-1214）由
+# trae_v5._V5_REMOTE_AGENT_MODELS 改走 solo_agent_remote。
 V5_MODELS = {
+    # 上游目录新出、旧 llm_utils_chat 表里没有的（issue #20）
     "minimax-m4", "minimax-m4-highspeed", "minimax-m3.1-flash",
     "glm-5.4", "qwen4-max", "qwen-3.6-plus", "kimi-k3.1-pro",
     "kimi-k3.1-pro-highspeed", "doubao-seed-2.2-turbo", "minimax-m2.7",
+    "kimi-k3.2-flash",
+    # 快照 chat 面（原本走 legacy SOLO llm_utils_chat 的那批）
+    "Doubao-Seed-Code", "DeepSeek-V4-Flash-Official", "DeepSeek-V4-Pro-Official",
     "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214",
+    "glm-5.2", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx",
+    "kimi-k2.8-preview", "kimi-k3", "mimo-v2.6-flash", "mimo-v2.6-pro",
+    "minimax-m3", "qwen-3.7-plus", "qwen3.8-flash", "qwen3.8-max",
+    "Doubao-Seed-2.1-Pro", "Doubao-Seed-2.1-Turbo", "Doubao-Seed-Evolving",
+    "step-5-preview",
 }
 # deepseek-v4.1-flash rides v5/generate (solo_agent_lite, MCP tools mounted): the
 # agent-v3 create_agent_task channel kept failing on it and burned one upstream
@@ -137,6 +156,10 @@ V5_MODEL_ALIASES = {
     "Kimi-K3.1-Pro-HighSpeed": "kimi-k3.1-pro-highspeed",
     "Doubao-Seed-2.2-Turbo": "doubao-seed-2.2-turbo",
     "MiniMax-M2.7": "minimax-m2.7",
+    # 上游实际写法是 "Highspeed"（小写 s），两种都收
+    "MiniMax-M4-Highspeed": "minimax-m4-highspeed",
+    "Kimi-K3.1-Pro-Highspeed": "kimi-k3.1-pro-highspeed",
+    "Kimi-K3.2-Flash": "kimi-k3.2-flash",
 }
 SOLO_AGENT_MODELS = {
     "Doubao-Seed-Code", "DeepSeek-V4-Flash-Official", "DeepSeek-V4-Pro-Official",
@@ -4188,6 +4211,9 @@ def model_entry(mid, meta, realm=None):
         item["disabled_reason"] = "当前网关没有这个模型的已知推理通道。"
     elif realm == "cn" and mid in SOLO_AGENT_MODELS:
         item["access"] = "solo"
+    elif realm == "cn" and mid in V5_MODELS:
+        # 只有 native v5/generate 一条通道（上游无 llm_utils_chat 条目）
+        item["access"] = "v5"
     if meta.get("dynamic"):
         item["catalog_eligible"] = meta.get("catalog_eligible")
         if meta.get("catalog_display_name"):
@@ -8716,10 +8742,15 @@ def _note_provider_terminal(account, exc, model):
         cooldown = min(900, int(cooldown * (2 ** min(fails, 4))))
     label = "rate limited" if code == 4011 else "quota exhausted"
     try:
-        note("Trae %s: %s" % (code, label), code=code, model=model,
-             cooldown=cooldown)
+        applied = note("Trae %s: %s" % (code, label), code=code, model=model,
+                       cooldown=cooldown)
+        # note_error 可能因 TRAE_NO_COOLDOWN 实际不冻结，日志要报真实生效值
+        try:
+            applied = float(applied)
+        except (TypeError, ValueError):
+            applied = float(cooldown)
         log("account %s cooled %.0fs after Trae %s (%s)"
-            % (str(getattr(account, "uid", ""))[:8], cooldown, code, label),
+            % (str(getattr(account, "uid", ""))[:8], applied, code, label),
             level="WARN", tag="chat")
     except Exception:
         pass

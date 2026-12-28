@@ -490,8 +490,14 @@ def _entry_by_key(realm, key):
 # ---------------------------------------------------------------------------
 
 def all_models(realm):
-    """该区全部条目（chat 面 + solo_agent / code_reviewer / refactor 等内部组）。"""
-    return list(load_snapshot(realm).get("models") or ())
+    """该区全部条目（chat 面 + solo_agent / code_reviewer / refactor 等内部组）。
+
+    末尾补上 v5-only 模型：上游有、快照没有（或只在 builder 组）的那批，
+    补齐后 /v1/models 能列出、别名索引也能解析到它们。
+    """
+    rows = list(load_snapshot(realm).get("models") or ())
+    rows.extend(v5_only_entries(realm))
+    return rows
 
 
 def models_for_realm(realm):
@@ -853,6 +859,113 @@ V5_MODEL_KEYS = frozenset({
     "kimi-k3.1-pro-highspeed", "doubao-seed-2.2-turbo", "minimax-m2.7",
 })
 
+# ---------------------------------------------------------------------------
+# v5-only 模型：上游账号目录里有、但本地快照（2026-10-17 客户端缓存）没有的。
+#
+# 这些模型不在旧 llm_utils_chat 表里，只能走 native v5/generate 通道
+# （见 trae_proxy.V5_MODELS 与 issue #20）。display_name / multimodal 取自上游
+# GET /api/remote/v1/models（CN 账号，2026-12-28 实测），不猜上下文窗口：
+# 该接口不返回 context_window，与 _merge_dynamic 一致按 116000 / 64000 兜底。
+#
+# 上游有、快照无的 9 个 + 快照里只在 builder 组的 2 个（qwen-3.6-plus /
+# minimax-m2.7，上游已把它们放进 chat 面）—— 合计 11 个进 /v1/models。
+# ---------------------------------------------------------------------------
+V5_ONLY_MODELS = {
+    "minimax-m4": {"display_name": "MiniMax-M4", "multimodal": True,
+                   "context_window": 116000, "context_window_max": 1000000,
+                   "thinking_options": ["light", "high", "extra_high"],
+                   "default_level": "extra_high", "consumption_rate": 0.37,
+                   "max_mode": True},
+    "minimax-m4-highspeed": {"display_name": "MiniMax-M4-Highspeed", "multimodal": True,
+                             "context_window": 116000, "context_window_max": 1000000,
+                             "thinking_options": ["light", "high", "extra_high"],
+                             "default_level": "extra_high", "consumption_rate": 0.75,
+                             "max_mode": True},
+    "minimax-m3.1-flash": {"display_name": "MiniMax-M3.1-Flash", "multimodal": True,
+                           "context_window": 116000, "context_window_max": 1000000,
+                           "thinking_options": ["light", "high", "extra_high"],
+                           "default_level": "extra_high", "consumption_rate": 0.09,
+                           "max_mode": True},
+    "glm-5.4": {"display_name": "GLM-5.4", "multimodal": True,
+                "context_window": 116000, "context_window_max": 1000000,
+                "thinking_options": ["light", "high", "extra_high"],
+                "default_level": "high", "consumption_rate": 0.78, "max_mode": True},
+    "qwen4-max": {"display_name": "Qwen4-Max", "multimodal": True,
+                  "context_window": 200000, "context_window_max": 1000000,
+                  "thinking_options": ["light", "high", "extra_high"],
+                  "default_level": "high", "consumption_rate": 0.69, "max_mode": True},
+    "kimi-k3.1-pro": {"display_name": "Kimi-K3.1-Pro", "multimodal": True,
+                      "context_window": 200000, "context_window_max": 1000000,
+                      "thinking_options": ["light", "high", "extra_high"],
+                      "default_level": "extra_high", "consumption_rate": 1.2, "max_mode": True},
+    "kimi-k3.1-pro-highspeed": {"display_name": "Kimi-K3.1-Pro-Highspeed", "multimodal": True,
+                                "context_window": 200000, "context_window_max": 1000000,
+                                "thinking_options": ["light", "high", "extra_high"],
+                                "default_level": "extra_high", "consumption_rate": 1.91,
+                                "max_mode": True},
+    "doubao-seed-2.2-turbo": {"display_name": "Seed-2.2-Turbo", "multimodal": True,
+                              "context_window": 256000, "context_window_max": None,
+                              "thinking_options": ["light", "high", "extra_high"],
+                              "default_level": "high", "consumption_rate": 0.11,
+                              "is_new": True},
+    "kimi-k3.2-flash": {"display_name": "Kimi-K3.2-Flash", "multimodal": True,
+                        "context_window": 200000, "context_window_max": 1000000,
+                        "thinking_options": ["light", "high", "extra_high"],
+                        "default_level": "extra_high", "consumption_rate": 0.13,
+                        "is_new": True, "max_mode": True},
+}
+
+
+def v5_only_entries(realm="cn"):
+    """补齐「只能走 v5/generate」的模型条目。
+
+    - 快照里完全没有的（V5_ONLY_MODELS）：按上游元数据合成一条；
+    - 快照里有但只在 builder 组（qwen-3.6-plus / minimax-m2.7）：提升进 chat 面。
+
+    两者都标 solo_transport=v5，让 trae_proxy._v5_enabled 直接认；不标
+    catalog_only —— 它们确实能调（上游 v5/generate 实测 200）。
+    """
+    realm = normalize_realm(realm)
+    if realm != "cn":
+        return []
+    known = {m.get("upstream_key"): m for m in (load_snapshot(realm).get("models") or ())}
+    out = []
+    for key in sorted(V5_MODEL_KEYS | set(V5_ONLY_MODELS)):
+        base = known.get(key)
+        if base is not None:
+            if base.get("chat"):
+                continue
+            entry = deepcopy(base)
+            entry["chat"] = True
+            entry["solo_transport"] = "v5"
+            entry["v5_only"] = True
+            out.append(entry)
+            continue
+        meta = V5_ONLY_MODELS.get(key)
+        if not meta:
+            continue
+        display = meta.get("display_name") or key
+        out.append({
+            "upstream_key": key, "key": key, "name": key,
+            "display_name": display,
+            "aliases": _aliases_for(key, display),
+            "chat": True, "realm": realm, "groups": [],
+            "context_window": meta.get("context_window") or 116000,
+            "context_window_max": meta.get("context_window_max") or None,
+            "max_output_tokens": meta.get("max_output_tokens") or 64000,
+            "multimodal": bool(meta.get("multimodal")),
+            "thinking": {"supported": True,
+                         "options": list(meta.get("thinking_options") or ()),
+                         "default_level": meta.get("default_level")},
+            "enabled": True, "status": True, "selectable": True,
+            "solo_transport": "v5", "v5_only": True,
+            "price": None, "consumption_rate": meta.get("consumption_rate"),
+            "model_type": "reasoning_model",
+            "max_mode": bool(meta.get("max_mode")),
+            "is_default": False, "is_new": bool(meta.get("is_new")),
+        })
+    return out
+
 
 def _merge_dynamic(realm, items, source_tag):
     """Join advisory UI metadata to this realm's chat snapshot, never inference state."""
@@ -1074,7 +1187,13 @@ def selftest(verbose=True):
         print("独占: intl=%d cn=%d" % (len(_exclusive("intl")), len(_exclusive("cn"))))
 
     check("INTL chat 面 = 10", len(intl) == 10, "实际 %d" % len(intl))
-    check("CN chat 面 = 20", len(cn) == 20, "实际 %d" % len(cn))
+    # CN chat 面 = 快照 chat 条目 + v5-only 补齐（上游有、快照没有或只在 builder 组）
+    cn_snap = len([m for m in (load_snapshot("cn").get("models") or ()) if m.get("chat")])
+    cn_v5 = len(v5_only_entries("cn"))
+    check("CN chat 面 = 快照 %d + v5 %d = %d" % (cn_snap, cn_v5, cn_snap + cn_v5),
+          len(cn) == cn_snap + cn_v5, "实际 %d" % len(cn))
+    check("v5-only 模型都标 solo_transport=v5",
+          all(m.get("solo_transport") == "v5" for m in cn if m.get("v5_only")))
     check("resolve('Claude-Opus-4.7') -> aws_claude_4.7_opus",
           resolve_upstream_key("Claude-Opus-4.7") == "aws_claude_4.7_opus",
           resolve_upstream_key("Claude-Opus-4.7"))
@@ -1140,7 +1259,7 @@ def selftest(verbose=True):
           resolve_upstream_key("Gemini-2.5-Flash", "intl"))
 
     payload = catalog_payload("cn")
-    check("catalog_payload cn 20 条", payload["count"] == 20, str(payload["count"]))
+    check("catalog_payload cn = chat 面条数", payload["count"] == len(cn), str(payload["count"]))
     check("catalog_payload intl 10 条",
           catalog_payload("intl")["count"] == 10)
     check("catalog_payload 每条 id 都能 resolve 回 upstream_key",

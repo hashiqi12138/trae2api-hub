@@ -33,12 +33,25 @@ V5_MCP_PREFIX = "mcp_%s_" % V5_MCP_SERVER_NAME
 V5_APP_ID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_]+")
-_V5_REMOTE_AGENT_MODELS = {"Kuka-T", "Doubao-Seed-Code", "qwen3.8-flash", "deepseek-v4.1-flash-1214"}
+#: 这些模型在 solo_agent_lite 下上游回 HTTP 500，必须走 solo_agent_remote
+#: （2026-12-28 实测：kimi-k2.8-preview / qwen3.8-flash / deepseek-v4.1-flash-1214
+#:  以及 doubao-seed-2.2-turbo 的 lite 通道）。
+_V5_REMOTE_AGENT_MODELS = {"Kuka-T", "Doubao-Seed-Code", "qwen3.8-flash",
+                        "deepseek-v4.1-flash-1214", "doubao-seed-2.2-turbo",
+                        "kimi-k2.8-preview"}
 # Models served by v5/generate whose declared MCP tools are never mounted upstream
-# (metadata allowed_tool_names stays ['ToolSearch']; solo_agent_lite answers HTTP 500).
-# Client tools ride a text protocol instead: schemas go in a raw_rules entry, the model
-# answers with <tool_call> text blocks, and tool results return as a <tool_result> user turn.
-V5_EMU_TOOL_MODELS = frozenset({"deepseek-v4.1-flash-1214"})
+# (metadata allowed_tool_names stays ['ToolSearch']).  Client tools ride a text
+# protocol instead: the schemas go into the user message, the model answers with
+# <tool_call> text blocks, and tool results return as a <tool_result> user turn.
+#: 上游对这些模型不挂载客户端 MCP 工具（allowed_tool_names 恒为 ["ToolSearch"]），
+#: 只能靠文本协议模拟工具调用。两个关键点（2026-12-28 实测）：
+#:   · 必须走 v5 的 chat_v3 agent —— 它不挂载任何工具，模型不会改用原生函数调用
+#:     被上游执行掉（"Tool's name X is not available in given tool list"）；
+#:   · 工具契约与 system prompt 必须放进 user_message —— 上游会静默丢弃超大的
+#:     raw_rules（MCode 的工具契约 95KB + system 45KB 全会被吞掉）。
+V5_EMU_TOOL_MODELS = frozenset({"deepseek-v4.1-flash-1214",
+                                 "kimi-k2.8-preview", "qwen3.8-flash",
+                                 "qwen-3.6-plus", "minimax-m2.7"})
 _V5_AGENT_TYPE_LOCK = threading.Lock()
 _V5_AGENT_TYPE_CACHE = {}
 _V5_COOLDOWN_LOCK = threading.Lock()
@@ -1077,6 +1090,7 @@ class V5SessionState:
         "key", "conversation_id", "context_id", "history_id_list",
         "user_message_id", "agent_run_id", "pending_tool_calls",
         "orig_to_full", "full_to_orig", "turn_count", "updated_at", "emu_tools",
+        "tool_schemas",
     )
 
     def __init__(self, key, conversation_id):
@@ -1092,6 +1106,7 @@ class V5SessionState:
         self.turn_count = 0
         self.updated_at = time.time()
         self.emu_tools = False  # text-protocol tool calls instead of mounted MCP tools
+        self.tool_schemas = {}  # tool name -> declared schema (emu argument typing)
 
 
 class V5SessionStore:
@@ -1206,6 +1221,41 @@ def _trailing_tool_messages(turns):
 
 _EMU_OPEN_TAG = "<tool_call>"
 _EMU_CLOSE_TAG = "</tool_call>"
+# Some v5 models answer the emu contract with their own markup instead of the
+# JSON block above. Both shapes are parsed so the client still gets a tool_call:
+#   * qwen-style XML: <tool_call><function=NAME><parameter=KEY>value</parameter></function></tool_call>
+#   * DeepSeek DSML:   <｜｜DSML｜｜ invoke name="NAME"><｜｜DSML｜｜ parameter name="KEY" string="true">v</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke>
+_EMU_XML_FUNC_RE = re.compile(r"<function=([A-Za-z0-9_.\-]+)>(.*?)</function\s*>", re.S)
+_EMU_XML_PARAM_RE = re.compile(r"<parameter=([A-Za-z0-9_.\-]+)>(.*?)</parameter\s*>", re.S)
+_DSML_CALLS_OPEN = "<\uff5c\uff5cDSML\uff5c\uff5c calls>"
+_DSML_CALLS_CLOSE = "</\uff5c\uff5cDSML\uff5c\uff5c calls>"
+_DSML_INVOKE_RE = re.compile(
+    "<\uff5c\uff5cDSML\uff5c\uff5c invoke name=\"([^\"]*)\">(.*?)</?\uff5c\uff5cDSML\uff5c\uff5c invoke>",
+    re.S)
+_DSML_PARAM_RE = re.compile(
+    "<\uff5c\uff5cDSML\uff5c\uff5c parameter name=\"([^\"]*)\"([^>]*)>(.*?)</?\uff5c\uff5cDSML\uff5c\uff5c parameter>",
+    re.S)
+
+#: v5 agent type used for models whose MCP tools never mount upstream: the plain
+#: chat agent keeps the model on the text protocol instead of the native
+#: function-calling path, which the gateway swallows for those models.
+V5_CHAT_AGENT_TYPE = "chat_v3"
+
+
+def _emu_tool_schemas(tools):
+    """Map tool name -> declared parameter schema (used to type emu arguments)."""
+    out = {}
+    for item in tools or []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters")
+        out[name] = params if isinstance(params, dict) else {}
+    return out
+
 
 
 def emu_tools_enabled(model_key):
@@ -1266,18 +1316,8 @@ def render_emu_tool_results(trailing_tools, state):
     return "Tool results:\n" + "\n".join(blocks)
 
 
-def _parse_emu_call(raw):
-    """Parse a <tool_call> body into [(tool_name, args_json_str), ...]."""
-    text = str(raw or "").strip()
-    text = re.sub(r"^```[A-Za-z]*\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
-    try:
-        obj = json.loads(text)
-    except Exception:
-        try:
-            obj, _end = json.JSONDecoder().raw_decode(text)
-        except Exception:
-            return [("", text)]
+def _calls_from_json(obj, text):
+    """Turn a decoded JSON tool-call payload into [(tool_name, args_json_str), ...]."""
     items = obj if isinstance(obj, list) else [obj]
     out = []
     for item in items:
@@ -1299,6 +1339,110 @@ def _parse_emu_call(raw):
     return out or [("", text)]
 
 
+def _emu_arg_type(schemas, tool_name, arg_name):
+    """Declared JSON-schema type of one argument ("" when unknown)."""
+    schema = (schemas or {}).get(tool_name) or {}
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict):
+        return ""
+    pdef = props.get(arg_name) or {}
+    ptype = pdef.get("type") if isinstance(pdef, dict) else ""
+    if isinstance(ptype, list):
+        ptype = next((t for t in ptype if t != "null"), "") or ""
+    return ptype if isinstance(ptype, str) else ""
+
+
+def _coerce_emu_arg(value, schemas, tool_name, arg_name, is_string=False):
+    """Type one emu-parsed argument according to the declared tool schema."""
+    text = value or ""
+    if text.startswith("\n"):
+        text = text[1:]
+    if text.endswith("\n"):
+        text = text[:-1]
+    ptype = _emu_arg_type(schemas, tool_name, arg_name)
+    if ptype == "string":
+        return text
+    if ptype == "boolean":
+        low = text.strip().lower()
+        return (low == "true") if low in ("true", "false") else text
+    if ptype in ("number", "integer"):
+        try:
+            return int(text) if ptype == "integer" else float(text)
+        except Exception:
+            return text
+    if ptype in ("array", "object"):
+        try:
+            return json.loads(text)
+        except Exception:
+            return text
+    if is_string:
+        return text
+    try:
+        parsed = json.loads(text)
+    except Exception:
+        return text
+    if isinstance(parsed, (int, float, bool)) or parsed is None:
+        return parsed
+    return text
+
+
+def _calls_from_xml(text, schemas=None):
+    """qwen-style <function=NAME><parameter=KEY>value</parameter></function>."""
+    calls = []
+    for m in _EMU_XML_FUNC_RE.finditer(text or ""):
+        name = m.group(1).strip()
+        args = {}
+        for pm in _EMU_XML_PARAM_RE.finditer(m.group(2)):
+            key = pm.group(1).strip()
+            args[key] = _coerce_emu_arg(pm.group(2), schemas, name, key)
+        calls.append((name, json.dumps(args, ensure_ascii=False)))
+    return calls
+
+
+def _calls_from_dsml(text, schemas=None):
+    """DeepSeek DSML invoke/parameter markup."""
+    calls = []
+    for m in _DSML_INVOKE_RE.finditer(text or ""):
+        name = m.group(1).strip()
+        args = {}
+        for pm in _DSML_PARAM_RE.finditer(m.group(2)):
+            key = pm.group(1).strip()
+            args[key] = _coerce_emu_arg(
+                pm.group(3), schemas, name, key,
+                is_string=("string=" in (pm.group(2) or "")),
+            )
+        calls.append((name, json.dumps(args, ensure_ascii=False)))
+    return calls
+
+
+def _parse_emu_call(raw, schemas=None):
+    """Parse a tool-call body into [(tool_name, args_json_str), ...].
+
+    Three shapes are accepted: the canonical JSON contract, the qwen-style XML
+    function tags and DeepSeek's DSML markup.
+    """
+    text = str(raw or "").strip()
+    text = re.sub(r"^```[A-Za-z]*\s*", "", text)
+    text = re.sub(r"\s*```$", "", text)
+    try:
+        obj = json.loads(text)
+    except Exception:
+        obj = None
+    if isinstance(obj, (dict, list)):
+        return _calls_from_json(obj, text)
+    xml_calls = _calls_from_xml(text, schemas)
+    if xml_calls:
+        return xml_calls
+    dsml_calls = _calls_from_dsml(text, schemas)
+    if dsml_calls:
+        return dsml_calls
+    try:
+        obj, _end = json.JSONDecoder().raw_decode(text)
+    except Exception:
+        return [("", text)]
+    return _calls_from_json(obj, text)
+
+
 def _partial_suffix_len(buf, tag):
     """Length of the longest suffix of buf that is a proper prefix of tag."""
     limit = min(len(buf), len(tag) - 1)
@@ -1309,24 +1453,42 @@ def _partial_suffix_len(buf, tag):
 
 
 class EmuToolCallParser:
-    """Incrementally split streamed model text into content and <tool_call> blocks."""
+    """Incrementally split streamed model text into content and tool-call blocks.
 
-    def __init__(self):
+    Accepts the canonical <tool_call>{json}</tool_call> contract plus the two
+    vendor-specific shapes the models fall back to (qwen-style XML function
+    tags and DeepSeek's DSML markup).
+    """
+
+    def __init__(self, schemas=None):
         self.buf = ""
         self.in_call = False
+        self.in_dsml = False
         self.calls = []  # [(tool_name, args_json_str)]
         self._strip_lead_fence = False
+        self.schemas = schemas or {}
+
+    def _parse(self, text):
+        return _parse_emu_call(text, self.schemas)
 
     def feed(self, chunk):
         """Consume one text delta and return the content that can be emitted now."""
         self.buf += chunk
         out = []
         while True:
+            if self.in_dsml:
+                end = self.buf.find(_DSML_CALLS_CLOSE)
+                if end < 0:
+                    return "".join(out)
+                self.calls.extend(self._parse(self.buf[:end]))
+                self.buf = self.buf[end + len(_DSML_CALLS_CLOSE):]
+                self.in_dsml = False
+                continue
             if self.in_call:
                 end = self.buf.find(_EMU_CLOSE_TAG)
                 if end < 0:
                     return "".join(out)
-                self.calls.extend(_parse_emu_call(self.buf[:end]))
+                self.calls.extend(self._parse(self.buf[:end]))
                 self.buf = self.buf[end + len(_EMU_CLOSE_TAG):]
                 self.in_call = False
                 self._strip_lead_fence = True
@@ -1336,31 +1498,43 @@ class EmuToolCallParser:
                 if m:
                     self.buf = self.buf[m.end():]
                 self._strip_lead_fence = False
-            start = self.buf.find(_EMU_OPEN_TAG)
-            if start < 0:
-                keep = _partial_suffix_len(self.buf, _EMU_OPEN_TAG)
+            cands = []
+            i_emu = self.buf.find(_EMU_OPEN_TAG)
+            if i_emu >= 0:
+                cands.append((i_emu, _EMU_OPEN_TAG))
+            i_dsml = self.buf.find(_DSML_CALLS_OPEN)
+            if i_dsml >= 0:
+                cands.append((i_dsml, _DSML_CALLS_OPEN))
+            if not cands:
+                keep = max(_partial_suffix_len(self.buf, _EMU_OPEN_TAG),
+                           _partial_suffix_len(self.buf, _DSML_CALLS_OPEN))
                 emit = self.buf[:len(self.buf) - keep]
                 self.buf = self.buf[len(self.buf) - keep:]
                 if emit:
                     out.append(emit)
                 return "".join(out)
-            head = re.sub(r"```[A-Za-z]*[ \t]*\r?\n?\s*$", "", self.buf[:start])
-            self.buf = self.buf[start + len(_EMU_OPEN_TAG):]
-            self.in_call = True
+            start, tag = min(cands)
+            head = self.buf[:start]
+            if tag == _EMU_OPEN_TAG:
+                head = re.sub(r"```[A-Za-z]*[ \t]*\r?\n?\s*$", "", head)
+                self.buf = self.buf[start + len(_EMU_OPEN_TAG):]
+                self.in_call = True
+            else:
+                self.buf = self.buf[start + len(_DSML_CALLS_OPEN):]
+                self.in_dsml = True
             if head:
                 out.append(head)
 
     def flush(self):
         """End of stream: return leftover content; keep an unterminated call as a call."""
         out = ""
-        if self.in_call:
+        if self.in_call or self.in_dsml:
             if self.buf.strip():
-                self.calls.extend(_parse_emu_call(self.buf))
+                self.calls.extend(self._parse(self.buf))
         elif self.buf:
             out = self.buf
         self.buf = ""
         return out
-
 
 def build_v5_request(account, payload, model_key, display_name=None, session_key=None, store=None,
                      force_fresh=False, agent_type_override=None, remote_agent_models=None,
@@ -1506,23 +1680,19 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
     new_state.orig_to_full = orig_to_full
     new_state.full_to_orig = full_to_orig
     new_state.emu_tools = emu
+    if emu:
+        new_state.tool_schemas = _emu_tool_schemas(payload.get("tools"))
+
 
     # Build raw_rules from system/developer instructions only (history is inlined into user_message)
     raw_rules = []
-    if sys_prompt:
+    emu_rule = build_emu_tool_rules(payload.get("tools")) if emu else None
+    if not emu and sys_prompt:
         raw_rules.append({
             "file_path": "SYSTEM_INSTRUCTIONS.md",
             "content": sys_prompt,
             "rule_type": "always_apply",
         })
-    if emu:
-        emu_rule = build_emu_tool_rules(payload.get("tools"))
-        if emu_rule:
-            raw_rules.append({
-                "file_path": "CLIENT_TOOLS.md",
-                "content": emu_rule,
-                "rule_type": "always_apply",
-            })
 
     _mstart, _mend, _mslice = _active_image_turn_range(payload.get("messages") or [])
     # Uploaded image_ids for the active turn, in message/part order (deduplicated).
@@ -1558,8 +1728,29 @@ def build_v5_request(account, payload, model_key, display_name=None, session_key
                 + inline_ctx
                 + "\n\nContinue directly from the latest tool outputs above. Do NOT re-read files already shown in the transcript unless they changed."
             )
+    if emu:
+        # Trae CN v5/generate silently drops oversized raw_rules entries (the emu
+        # contract alone is ~95KB with a full client tool set, the MCode system
+        # prompt another ~45KB), so emu models carry both the system prompt and
+        # the tool contract inside the user message, which upstream renders
+        # verbatim instead of dropping it.
+        head = []
+        if sys_prompt:
+            head.append("<system_instructions>\n" + sys_prompt + "\n</system_instructions>")
+        if emu_rule:
+            head.append(emu_rule)
+        if head:
+            user_txt = "\n\n".join(head) + "\n\n" + (user_txt or "")
 
-    agent_type = agent_type_override or resolve_v5_agent_type(model_key, remote_agent_models=remote_agent_models)
+    if emu:
+        # No MCP tools are mounted for these models upstream (allowed_tool_names
+        # stays ["ToolSearch"]), so the native function-calling path is executed
+        # and swallowed by the gateway. v5 "chat_v3" keeps the model on the text
+        # protocol, where the emu contract survives.
+        agent_type = V5_CHAT_AGENT_TYPE
+    else:
+        agent_type = agent_type_override or resolve_v5_agent_type(model_key, remote_agent_models=remote_agent_models)
+
     if agent_type == "solo_agent_remote" and caps is not None:
         raw_rules.append({
             "file_path": "TOOL_ROUTING.md",
@@ -1720,7 +1911,11 @@ def open_v5_chat(account, payload, model_key, display_name=None, session_key=Non
     def _retry_fresh_on_400(failed_body):
         cur_agent_cfg = ((failed_body.get("run_context") or {}).get("agent") or {})
         cur_agent = cur_agent_cfg.get("agent_type")
-        alt_agent = "solo_agent_remote" if cur_agent == "solo_agent_lite" else "solo_agent_lite"
+        if emu_tools_enabled(model_key) and bool(payload.get("tools")):
+            alt_agent = V5_CHAT_AGENT_TYPE
+        else:
+            alt_agent = "solo_agent_remote" if cur_agent == "solo_agent_lite" else "solo_agent_lite"
+
         if cur_agent_cfg.get("mode_type") == 2:
             body_std, state_std, full_std, meta_std = build_v5_request(
                 account, payload, model_key,
@@ -2078,7 +2273,9 @@ def iter_v5_deltas(v5_resp, terminal_checker=None, status_mapper=None,
     full_to_orig = getattr(v5_resp, "full_to_orig", None) or {}
     store = getattr(v5_resp, "store", None)
     turn_count = getattr(v5_resp, "turn_count", 0)
-    emu_parser = EmuToolCallParser() if getattr(v5_resp, "emu_tools", False) else None
+    emu_parser = (EmuToolCallParser(getattr(state, "tool_schemas", None))
+                   if getattr(v5_resp, "emu_tools", False) else None)
+
 
     cur_event = ""
     seen_events = []

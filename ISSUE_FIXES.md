@@ -36,13 +36,13 @@ POST /settings/model-context 接受 model、label、realm；空 label 清除覆�
 
 | 命令 | 结果 |
 | --- | --- |
-| python _test_trae.py | 240 PASS / 0 FAIL |
-| python -m unittest test_issue_context test_issue_desktop test_issue_scheduling | 84 tests OK（35 + 12 + 37） |
-| python _test_issue_usage.py | 64 checks / 0 FAIL |
-| python test_issue_http.py | 95 PASS / 0 FAIL |
-| python test_issue_solo.py | 52 PASS / 0 FAIL |
-| python test_issue_packaging.py | 63 PASS / 0 FAIL，5 项 Windows POSIX 执行位检查跳过 |
-| node test_issue_dashboard.js | 53 PASS / 0 FAIL |
+| python tests/_test_trae.py | 240 PASS / 0 FAIL |
+| python -m unittest discover -s tests -t . | 84 tests OK（35 + 12 + 37） |
+| python tests/_test_issue_usage.py | 64 checks / 0 FAIL |
+| python tests/test_issue_http.py | 95 PASS / 0 FAIL |
+| python tests/test_issue_solo.py | 52 PASS / 0 FAIL |
+| python tests/test_issue_packaging.py | 63 PASS / 0 FAIL，5 项 Windows POSIX 执行位检查跳过 |
+| node tests/test_issue_dashboard.js | 53 PASS / 0 FAIL |
 | git diff --check | 通过 |
 
 HTTP 套件使用随机 loopback 端口、临时账号/用量目录、mock 上游。桌面导入集成测试用临时加密 storage.json 穿过真实解密、导入 helper 和 Handler，不仅读 mock 结果。脚本式测试请分进程执行，勿把 usage/solo 当 unittest 模块混跑，以免模块全局状态串扰。
@@ -60,11 +60,11 @@ CI 已增加以上回归，并配置 Python 3.11/3.13/3.14。发布前先推送�
 部署验证命令（在现有部署完成文件同步、重启后运行）：
 
 ```bash
-python _test_trae.py
-python test_issue_http.py
-python test_issue_solo.py
+python tests/_test_trae.py
+python tests/test_issue_http.py
+python tests/test_issue_solo.py
 docker build -t trae2api-hub:issue-fixes .
-docker run --rm trae2api-hub:issue-fixes python _test_trae.py
+docker run --rm trae2api-hub:issue-fixes python tests/_test_trae.py
 ```
 
 问题修复对照如上；GitHub Release / Actions 记录是远端发布与镜像结果的依据，本文件不以静态文本替代实时发布状态。
