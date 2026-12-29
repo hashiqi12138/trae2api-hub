@@ -49,8 +49,8 @@
 ~~~bash
 python -m unittest test_oauth_core test_oauth_http
 node test_oauth_dashboard.js
-node test_issue_dashboard.js
-python test_issue_http.py
+node tests/test_issue_dashboard.js
+python tests/test_issue_http.py
 ~~~
 
 全流程不读取操作系统凭证库或真实账号文件；单元测试 fake transport 不访问上游。

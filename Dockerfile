@@ -4,8 +4,8 @@
 #
 # 零 pip 依赖：协议、SSE 解析、AES/凭证解密全部为 Python 标准库实现
 # （协议事实源见 .team/PROTOCOL.md）。镜像里也带上自检脚本，便于容器内排障：
-#   docker run --rm trae2api-hub:latest python _test_trae.py
-#   docker run --rm trae2api-hub:latest python _diag_gateway.py --help
+#   docker run --rm trae2api-hub:latest python tests/_test_trae.py
+#   docker run --rm trae2api-hub:latest python scripts/_diag_gateway.py --help
 # ===========================================================================
 FROM python:3.11-alpine
 

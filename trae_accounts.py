@@ -82,6 +82,13 @@ COOLDOWN_CAP = 900
 BREAKER_AUTH = 300          # 1001 / 401 / 403：凭证类硬错误
 BREAKER_RISK = 1800         # 4019：风控命中，同区出口需要长冷却
 COOLDOWN_RATE = 120         # 429：速率
+# 排查模式（默认关闭）：TRAE_NO_COOLDOWN=1 时，限流/4xx 只记错误时间、**不冻结账号**，
+# 方便连续排查多个模型；认证类熔断（1001/401/403）仍照旧，避免拿死凭据硬撞上游。
+try:
+    NO_COOLDOWN = str(os.environ.get("TRAE_NO_COOLDOWN") or "").strip().lower() in (
+        "1", "true", "yes", "on")
+except Exception:
+    NO_COOLDOWN = False
 # issue #38: skip accounts whose credit snapshot is known to be at/below this
 # floor. 0 (default) still excludes known-zero/exhausted accounts; raise via
 # env (e.g. 100) to keep a one-day check-in reserve.
@@ -1778,6 +1785,12 @@ class Account(object):
             if window > 0:          # cooldown=0：只记错误时间（刷新退避用），不冻结
                 self.cooldown_until = max(self.cooldown_until, now + window)
             seconds = window
+        if NO_COOLDOWN and code not in (1001, 401, 403):
+            # 排查模式：冷却窗口归零（只留错误时间），账号不冻结、可连续试。
+            self.cooldown_until = 0.0
+            self.model_cooldowns = {}
+            self.quota_refused_at = 0
+            seconds = 0
         if persist:
             self.save()
         return seconds

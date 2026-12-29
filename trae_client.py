@@ -1630,7 +1630,12 @@ def fetch_remote_models(account, realm=None, functions=None, timeout=15):
             return _parse_remote_models(raw, funcs)
         except urllib.error.HTTPError as exc:
             status = exc.code
-            exc.close()
+            try:
+                exc.close()
+            except Exception:
+                # Some upstream errors carry no readable body; closing
+                # them must not abort the 404/405 route fallback below.
+                pass
             if status not in (404, 405):
                 raise UpstreamError("catalog_http", "catalog request rejected", status) from None
             last = UpstreamError("catalog_http", "catalog route not found", status)
