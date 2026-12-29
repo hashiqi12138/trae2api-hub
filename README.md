@@ -184,6 +184,26 @@ curl "http://127.0.0.1:8791/v1/models?realm=cn"
 - `realm=cn`：**32 个**国内版模型，全部走 v5/generate，完整清单见 [模型清单与推理通道](#-模型清单与推理通道)
 - `realm=intl`：**6 个**可直接调用的国际版模型（目录快照共 10 个，其余 4 个需要升级，调用返回 `upgrade_required`）
 
+### Claude Desktop 第三方推理（Gateway 别名视图）
+
+Claude Desktop 对 `custom-3p`（`providerId=gateway`）发现的模型会跑本地白名单：放行含 `claude`/`sonnet`/`opus`/`haiku`/`anthropic` 等词或 `sonnet-4` 形态的 id，拒绝含 `deepseek`/`glm`/`kimi`/`qwen`/`minimax`/`doubao`/`seed-` 等竞品词的 id——网关真实 cn 模型名会全部被过滤（按客户端源码规则离线核对通过数为 0/32）。
+
+网关内置了 **Claude 兼容别名视图**，无需外挂代理：
+
+- **配置项**：提供商类型选 `gateway`（自定义第三方网关）；**Base URL 填根地址 `http://127.0.0.1:8791`（不带 `/v1`）**——Claude Desktop 会自行拼接 `/v1/models` 和 `/v1/messages`；API Key 填网关 Key（支持 `Authorization: Bearer` 与 `x-api-key`）。
+- **触发条件**：请求 `/v1/models` 带 `anthropic-version` 头时返回别名视图（Claude Desktop 发现固定带 `anthropic-version: 2023-06-01` 请求 `/v1/models?limit=1000`）。也可手动用 `?claude_alias=1` 或 `?view=claude` 预览。**不带该头的普通 OpenAI 客户端 `/v1/models` 完全不变。**
+- **默认别名**（离线确定性生成，覆盖全部 cn 独占 chat 模型）：
+  - `sonnet-cn01` … `sonnet-cnNN`：逐个映射合法 cn 模型；
+  - `haiku-cn01`：默认指向 `DeepSeek-V4-Flash-Official`；
+  - `opus-cn01`：默认指向 `DeepSeek-V4-Pro-Official`。
+- **客户端显示与默认档位**：每行 `display_name` 为 `真实显示名 (别名)`（如 `DeepSeek-V4-Flash (sonnet-cn01)`），避免客户端 `Jli` 分组折叠；同时带 `anthropic_family_tier` 与每档首条 `is_family_default`，使客户端 `ANTHROPIC_DEFAULT_{SONNET,HAIKU,OPUS}_MODEL` 默认指向 `sonnet-cn01` / `haiku-cn01` / `opus-cn01` 等别名，后台小模型调用也不会回退成 `claude-*` 真名。
+- **热更新自定义映射**：面板设置接口 `POST /settings/save` 支持 `claude_aliases` 字段（落盘到 `settings.json`，**每次请求现读、无需重启网关**）：
+  - 传 `{"sonnet-fast": "DeepSeek-V4.1-Flash", "opus-main": "DeepSeek-V4-Pro-Official"}` 覆盖映射；
+  - 传 `{}` 表示不暴露任何别名；传 `null` 或 `"default"` 删除配置、恢复默认映射；
+  - 别名仅允许 `sonnet-`/`opus-`/`haiku-` 前缀 + 小写字母/数字/连字符（自动过客户端白名单、不含竞品词、不以 `claude` 开头）；目标必须是当前 **cn 独占** chat 模型（`key_realm_span == ("cn",)` 且 `exclusive_realm == "cn"`）；非法映射整体返回 400，不部分落盘。
+- **防误落 intl 保护**：`/v1/messages` 收到未注册别名或任何 `claude*` 名称时本地直接返回 400，**绝不转发上游**（`claude` 在网关 `INTL_EXCLUSIVE_PREFIXES` 中，原样直发会被判到 intl）。命中别名后先改写为真实 cn 模型再走路由；同时仍受显式 `?realm=`/`X-Realm`、Key 绑定出口、全局封禁和 Key 模型白名单约束（白名单填别名、显示名或真实 cn 模型名任一命中即放行）。
+- **升级生效**：别名视图属于网关进程内代码；若你的网关进程是在加入该功能之前启动的，需在方便时重启网关进程后才会出现别名（面板/账号配置热生效，进程代码不热加载）。
+
 ---
 
 ## 🔀 Qoder CN 中转（可选）

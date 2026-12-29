@@ -12,6 +12,7 @@ import os
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import trae_accounts as A
@@ -303,6 +304,193 @@ class Issue41FallbackWrapperTests(unittest.TestCase):
         self.assertFalse(P.should_retry_envelope(exc, False, 1))
         self.assertFalse(P.should_retry_envelope(exc, True, 0))
 
+
+
+class _FakeV5Upstream:
+    """Minimal v5 SSE line iterator for exercising the real iter_inner_sse path."""
+
+    def __init__(self, events):
+        raw = b""
+        for ev, obj in events:
+            raw += ("event: " + ev + "\ndata: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode("utf-8")
+        self._lines = raw.splitlines(keepends=True)
+        self.closed = False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def close(self):
+        self.closed = True
+
+
+class PlanRestricted1005Tests(unittest.TestCase):
+    def test_format_1005_extracts_plan_from_extra(self):
+        msg = V5.format_upstream_error_message(
+            {"code": 1005, "message": "", "extra": '{"plan":5}'}, default_msg="v5 error")
+        self.assertIn("套餐", msg)
+        self.assertIn("plan=5", msg)
+        self.assertNotEqual(msg, "v5 error")
+        # malformed / missing extra still yields a readable message
+        for extra in ("not-json", "", None, {"plan": 3}):
+            m = V5.format_upstream_error_message(
+                {"code": 1005, "message": "", "extra": extra})
+            self.assertIn("套餐", m)
+        # non-empty upstream message is preserved alongside the hint
+        m2 = V5.format_upstream_error_message(
+            {"code": 1005, "message": "plan denied", "extra": "{\"plan\":5}"})
+        self.assertIn("plan denied", m2)
+        self.assertIn("plan=5", m2)
+
+    def test_error_map_and_no_retry_no_cooldown(self):
+        st, detail, kind = P.trae_error_status(1005, "当前账号套餐不支持该模型")
+        self.assertEqual(st, 400)
+        self.assertEqual(kind, "subscription_required")
+        self.assertIn("trae 1005", detail)
+
+        msg, etype = P.friendly_upstream_error(400, "v5 error 1005: 当前账号套餐不支持该模型")
+        self.assertEqual(etype, "invalid_request_error")
+        self.assertIn("套餐", msg)
+        self.assertNotIn("瞬时故障", msg)
+
+        for exc in (P.UpstreamStatus(400, "v5 error 1005: plan"),
+                    P.UpstreamStatus(502, "v5 error 1005: plan"),
+                    P.UpstreamStatus(502, "trae 1005 subscription_required: plan")):
+            self.assertFalse(P.should_retry_envelope(exc, False, 0))
+            acct = mock.Mock()
+            acct.uid = "u1005"
+            acct.realm = "cn"
+            fake_pool = SimpleNamespace(affinity=SimpleNamespace(unbind=mock.Mock()))
+            with mock.patch.object(P, "POOL", fake_pool):
+                P._handle_envelope_account_cooldown(
+                    acct, exc, model="glm-5.4", session_key="sess-1")
+            acct.note_error.assert_not_called()
+            fake_pool.affinity.unbind.assert_not_called()
+
+    def _run_anthropic(self, opener, stream=False):
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        from types import SimpleNamespace as NS
+
+        account = NS(uid="acct1005", token="tok", realm="cn", extra={}, enabled=True,
+                     note_error=mock.Mock(), note_success=mock.Mock())
+
+        class Quiet(P.Handler):
+            def log_message(self, *args, **kwargs):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+        t = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        t.start()
+        pool = NS(affinity=NS(unbind=mock.Mock()), count_ready=lambda *a, **k: 1)
+        def _open3(payload, **kwargs):
+            return opener(payload, **kwargs), account, b""
+
+        try:
+            with mock.patch.multiple(
+                    P, auth_required=lambda: False, identify_key=lambda _k: None,
+                    API_KEY=None, POOL=pool, record_usage=mock.Mock(),
+                    record_error=mock.Mock(), open_upstream=mock.Mock(side_effect=_open3)), \
+                 mock.patch.object(P.Handler, "_model_precheck", return_value=None), \
+                 mock.patch.object(P.Handler, "_prepare_degrade", return_value=None), \
+                 mock.patch.object(P.Handler, "_effective_realm", return_value="cn"), \
+                 mock.patch.object(P.Handler, "_key_id_for_usage", return_value=None), \
+                 mock.patch.object(P.time, "sleep", return_value=None):
+                conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+                try:
+                    payload = {"model": "glm-5.4", "max_tokens": 32,
+                               "messages": [{"role": "user", "content": "hi"}],
+                               "stream": stream}
+                    conn.request("POST", "/v1/messages", json.dumps(payload),
+                                 {"Content-Type": "application/json"})
+                    resp = conn.getresponse()
+                    body = resp.read().decode("utf-8")
+                    status = resp.status
+                finally:
+                    conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            t.join(timeout=2)
+        return status, body, account, pool
+
+    def test_anthropic_non_stream_1005_returns_400_without_reopen(self):
+        calls = []
+
+        def opener(payload, **kwargs):
+            calls.append(kwargs.get("solo_model"))
+            if len(calls) == 1:
+                return _FakeV5Upstream([
+                    ("error", {"code": 1005, "message": "", "extra": '{"plan":5}'}),
+                ])
+            # if the buggy code reopens, emulate the legacy 4001 envelope
+            return _FakeV5Upstream([
+                ("error", {"code": 4001, "message": "We're sorry, the param is invalid."}),
+            ])
+
+        status, body, account, pool = self._run_anthropic(opener, stream=False)
+        self.assertEqual(status, 400, body)
+        self.assertIn("套餐", body)
+        self.assertIn("plan=5", body)
+        self.assertNotIn("4001", body)
+        self.assertNotIn("瞬时故障", body)
+        self.assertEqual(calls, ["glm-5.4"])
+        account.note_error.assert_not_called()
+        pool.affinity.unbind.assert_not_called()
+
+    def test_anthropic_stream_1005_reports_error_without_cooldown(self):
+        calls = []
+
+        def opener(payload, **kwargs):
+            calls.append(kwargs.get("solo_model"))
+            return _FakeV5Upstream([
+                ("error", {"code": 1005, "message": "", "extra": '{"plan":5}'}),
+            ])
+
+        status, body, account, pool = self._run_anthropic(opener, stream=True)
+        self.assertEqual(status, 200, body)
+        self.assertIn("error", body)
+        self.assertIn("套餐", body)
+        self.assertEqual(calls, ["glm-5.4"])
+        account.note_error.assert_not_called()
+        pool.affinity.unbind.assert_not_called()
+
+    def test_anthropic_non_stream_transient_reopen_keeps_solo_model(self):
+        calls = []
+
+        def opener(payload, **kwargs):
+            sm = kwargs.get("solo_model")
+            calls.append(sm)
+            if len(calls) == 1:
+                # genuinely transient upstream fault on v5 -> worth one reopen
+                return _FakeV5Upstream([
+                    ("error", {"code": 418, "message": "provider_error: temporary glitch"}),
+                ])
+            if sm is None:
+                # legacy raw transport when solo_model is lost on reopen
+                return _FakeV5Upstream([
+                    ("error", {"code": 4001, "message": "raw channel param invalid"}),
+                ])
+            return _FakeV5Upstream([
+                ("output_text_delta", {"delta": "hello from v5"}),
+                ("request_completion", {"finish_reason": "stop"}),
+            ])
+
+        status, body, _, _ = self._run_anthropic(opener, stream=False)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(len(calls), 2, body)
+        self.assertEqual(calls, ["glm-5.4", "glm-5.4"])
+        obj = json.loads(body)
+        text = (obj["content"][0]["text"] if isinstance(obj.get("content"), list)
+                else obj["choices"][0]["message"]["content"])
+        self.assertEqual(text, "hello from v5")
 
 if __name__ == "__main__":
     unittest.main()

@@ -430,6 +430,46 @@ def set_banned_models(accounts_dir, value):
     return patterns
 
 
+# -------------------------------------------------------- claude alias view
+CLAUDE_ALIASES_KEY = "claude_aliases"
+
+
+def claude_aliases(accounts_dir):
+    """settings.json 中的 claude_aliases 覆盖表（dict）；未配置该键返回 None。
+
+    None 与 {} 语义不同：None 表示「未配置，使用自动默认别名」；{} 表示
+    「用户显式清空，不暴露任何别名」。此处只取原始字符串键值，别名命名空间与
+    目标 cn 独占性由 trae_claude_alias 在每请求读取时校验（改动热生效）。
+    """
+    with _lock:
+        data = load(accounts_dir)
+    if CLAUDE_ALIASES_KEY not in data:
+        return None
+    raw = data.get(CLAUDE_ALIASES_KEY)
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+            out[k.strip()] = v.strip()
+    return out
+
+
+def set_claude_aliases(accounts_dir, mapping):
+    """落盘 claude_aliases（dict）；传 None 删除该键以恢复默认映射。
+
+    调用方须先用 trae_claude_alias.validate_alias_map 校验并清洗 mapping。
+    """
+    with _lock:
+        data = load(accounts_dir)
+        if mapping is None:
+            data.pop(CLAUDE_ALIASES_KEY, None)
+        else:
+            data[CLAUDE_ALIASES_KEY] = dict(mapping)
+        save(accounts_dir, data)
+    return mapping
+
+
 # ------------------------------------------------------- panel sessions
 PANEL_SECRET_KEY = "panel_session_secret"
 _SAFE_TOKEN_PART = re.compile(r"^[A-Za-z0-9_-]+$")

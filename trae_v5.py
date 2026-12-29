@@ -898,7 +898,7 @@ def _peek_http_error_body(exc, max_bytes=65536):
 
 
 def format_upstream_error_message(obj, default_msg="upstream error"):
-    """Format an upstream Trae SSE error dict, enriching empty 4031 quota messages from extra JSON."""
+    """Format an upstream Trae SSE error dict, enriching empty 4031/1005 messages from extra JSON."""
     if not isinstance(obj, dict):
         return str(obj or default_msg)
     code = obj.get("code")
@@ -913,16 +913,23 @@ def format_upstream_error_message(obj, default_msg="upstream error"):
         err_tag = err_obj.strip()
     if not err_tag and obj.get("type"):
         err_tag = str(obj.get("type") or "").strip()
+    extra_info = {}
+    raw_extra = obj.get("extra")
+    if isinstance(raw_extra, str) and raw_extra.strip():
+        try:
+            parsed_extra = json.loads(raw_extra)
+            if isinstance(parsed_extra, dict):
+                extra_info = parsed_extra
+        except Exception:
+            extra_info = {}
+    elif isinstance(raw_extra, dict):
+        extra_info = raw_extra
+    if str(code) == "1005":
+        plan = extra_info.get("plan")
+        plan_hint = ("（要求套餐档位 plan=%s）" % plan) if plan not in (None, "") else ""
+        hint = "当前账号套餐不支持该模型，请升级套餐或切换其他模型%s" % plan_hint
+        msg = (msg + "；" + hint) if msg else hint
     if not msg and str(code) == "4031":
-        extra_info = {}
-        raw_extra = obj.get("extra")
-        if isinstance(raw_extra, str) and raw_extra.strip():
-            try:
-                extra_info = json.loads(raw_extra)
-            except Exception:
-                extra_info = {}
-        elif isinstance(raw_extra, dict):
-            extra_info = raw_extra
         rule = str(extra_info.get("hit_rule") or "day").strip()
         act_id = str(extra_info.get("activity_id") or "").strip()
         reset_hint = ""

@@ -65,6 +65,7 @@ except Exception:  # pragma: no cover - optional transport module
     trae_v5 = None
 import trae_anthropic
 import trae_catalog
+import trae_claude_alias
 import trae_qoder
 import trae_fingerprint
 import trae_probe
@@ -3530,6 +3531,30 @@ def gateway_models_for_agents(realm=None):
     return {"models": out[:80]}
 
 
+_CLAUDE_CN_ROWS_CACHE = {"at": 0.0, "rows": []}
+
+
+def claude_alias_cn_rows():
+    """cn chat 目录 [(mid, meta)]（与 fetch_models('cn') 同源，5 秒内存缓存避免重复打日志）。"""
+    now = time.time()
+    if _CLAUDE_CN_ROWS_CACHE["rows"] and now - _CLAUDE_CN_ROWS_CACHE["at"] < 5.0:
+        return list(_CLAUDE_CN_ROWS_CACHE["rows"])
+    rows = fetch_models(realm="cn")
+    _CLAUDE_CN_ROWS_CACHE["at"] = now
+    _CLAUDE_CN_ROWS_CACHE["rows"] = rows
+    return list(rows)
+
+
+def claude_alias_mapping():
+    """当前生效的 {alias_lower: real_cn_key}（settings.json 每请求现读，改完即生效）。"""
+    cn_keys = [mid for mid, _ in claude_alias_cn_rows()]
+    override = trae_settings.claude_aliases(ACCOUNTS_DIR)
+    data = ({trae_claude_alias.SETTINGS_KEY: override}
+            if override is not None else {})
+    return trae_claude_alias.effective_aliases(
+        data, cn_keys, exclusive_realm_fn=exclusive_realm)
+
+
 def runtime_settings_view():
     """Current panel-visible settings (never returns the password or the key)."""
     key = API_KEY or ""
@@ -3566,6 +3591,8 @@ def runtime_settings_view():
         # 把已有阈值覆盖成默认值。
         "limits": trae_settings.limits_data(ACCOUNTS_DIR),
         "auto_degrade": trae_settings.auto_degrade(ACCOUNTS_DIR),
+        "claude_aliases": claude_alias_mapping(),
+        "claude_aliases_custom": trae_settings.claude_aliases(ACCOUNTS_DIR) is not None,
         "model_context": trae_settings.model_context(ACCOUNTS_DIR),
         "accounts_dir": ACCOUNTS_DIR,
         "usage_dir": USAGE_DIR,
@@ -7766,6 +7793,7 @@ TRAE_ERROR_MAP = {
     4011: (429, "rate_limited"),     # 上游限流：终止本次请求并短暂冷却账号
     4023: (400, "model_unknown"),    # 模型未知 -> 用 model_list 的 name
     4026: (400, "context_length_exceeded"),  # agent-v3: prompt exceeds ~1M
+    1005: (400, "subscription_required"),  # 套餐权限不足 -> 直接回客户端，不重试不冷却
     4000104: (400, "invalid_request"),       # agent-v3: inserted document too large
 }
 
@@ -8642,6 +8670,10 @@ def friendly_upstream_error(code, detail):
         return ("Trae 免费额度已用尽（4008 quota exceeded）：等待额度恢复或升级套餐；"
                 "这不是 4015 风控。上游详情：%s" % (detail[:240] or "(无详情)"),
                 "quota_exceeded")
+    if re.search(r"(?<!\d)1005(?!\d)", detail):
+        return ("当前账号套餐不支持该模型（Trae 1005）：该模型需升级套餐后使用，"
+                "请切换其他模型或升级套餐；网关不会重试或冷却账号。上游详情：%s"
+                % (detail[:240] or "(无详情)"), "invalid_request_error")
     if "trae 4023" in detail or "model_unknown" in detail:
         return ("上游不认识该模型（Trae 4023）。若 /v1/models 里该条 "
                 "available=false / catalog_only=true，表示目录里有、但当前账号的 "
@@ -8769,6 +8801,9 @@ def _handle_envelope_account_cooldown(account, exc, model=None, session_key=None
     detail = getattr(exc, "detail", "") or ""
     if "4008" in detail or "exceeded the quota" in detail.lower():
         return
+    if re.search(r"(?<!\d)1005(?!\d)", detail):
+        # 套餐权限不足是账号套餐属性，不是账号健康故障：不冷却、不解绑会话
+        return
     if isinstance(exc, InvalidToolArguments):
         # issue #37：坏参数是模型生成内容的问题，**不是账号不可用**——
         # 记录成账号冷却会让一个健康账号被无辜停用（还会解绑会话）。
@@ -8857,6 +8892,8 @@ def should_retry_envelope(exc, emitted_bytes, attempt):
         return False
     status_int = _to_int_status(getattr(exc, "status", 502))
     detail = getattr(exc, "detail", "") or ""
+    if re.search(r"(?<!\d)1005(?!\d)", detail):
+        return False
     # 401/403 (含 10605 排队被拒) 与 429 在未吐出字节前均允许通过 reopen 换号重试
     if status_int in (401, 403, 429):
         return True
@@ -11108,12 +11145,14 @@ class Handler(BaseHTTPRequestHandler):
             target = detect_model_realm(fallback) or realm
         return fallback, target, reason
 
-    def _model_precheck(self, model, realm, aliases=()):
+    def _model_precheck(self, model, realm, aliases=(), key_models=None):
         """模型级前置拒绝（统一落点，全部在 open_upstream 之前）。
 
         顺序：跨区错配[既有] -> 全局封禁[P1-4] -> Key 白名单[P1-4]。
         三处请求入口（chat / responses / anthropic messages）**共用本方法**——
         新增入口必须一并挂上，否则会出现「chat 被拦、别的协议绕过」的缺口。
+        key_models 为 None 时 Key 白名单只匹配 model（既有语义不变）；别名改写
+        场景传入候选列表时，命中其中任意一个即视为白名单放行。
         """
         self._precheck_status = 400
         quota_error = self._key_quota_error()
@@ -11126,6 +11165,10 @@ class Handler(BaseHTTPRequestHandler):
             blocked = self._cross_realm_error(name, realm) or self._banned_model_error(name)
             if blocked:
                 return blocked
+        if key_models is not None:
+            for cand in key_models:
+                if not self._key_model_error(cand):
+                    return ""
         return self._key_model_error(model)
 
     def _request_realm(self, explicit=None):
@@ -11660,6 +11703,12 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/v1/models", "/models", "/models/available", "/admin/models"):
             if not self._authorized():
                 return
+            _tv = ("1", "true", "yes", "on")
+            claude_view = bool(self.headers.get("anthropic-version")) or \
+                (query.get("claude_alias") or [""])[0].lower() in _tv or \
+                (query.get("view") or [""])[0].lower() == "claude"
+            if claude_view:
+                return self._claude_alias_models_response(query)
             req_realm = trae_realm(self._request_realm() or CURRENT_REALM)
             truthy = ("1", "true", "yes", "on")
             diagnostics = (path in ("/models/available", "/admin/models") or
@@ -12042,6 +12091,25 @@ class Handler(BaseHTTPRequestHandler):
         if payload is None:
             return
         reply = {}
+        # 先校验 claude_aliases 再写任何键：非法映射整体 400，不留下部分落盘。
+        has_claude_aliases = "claude_aliases" in payload
+        next_claude_aliases = None
+        if has_claude_aliases:
+            raw_ca = payload.get("claude_aliases")
+            if raw_ca is None or raw_ca == "default":
+                next_claude_aliases = None
+            elif isinstance(raw_ca, dict):
+                cn_keys = [mid for mid, _ in claude_alias_cn_rows()]
+                next_claude_aliases, ca_errors = trae_claude_alias.validate_alias_map(
+                    raw_ca, cn_keys=cn_keys, exclusive_realm_fn=exclusive_realm)
+                if ca_errors:
+                    return self._error(
+                        400, "claude_aliases 无效：" + "；".join(ca_errors[:6]),
+                        "invalid_request_error")
+            else:
+                return self._error(
+                    400, "claude_aliases must be an object {alias: cn_model} or null",
+                    "invalid_request_error")
         if "api_keys" in payload:
             raw = payload.get("api_keys")
             if not isinstance(raw, list):
@@ -12096,6 +12164,10 @@ class Handler(BaseHTTPRequestHandler):
             # P1-4：全局封禁列表（逗号/分号/换行分隔均可，清洗在 trae_settings）。
             reply["banned_models"] = trae_settings.set_banned_models(
                 ACCOUNTS_DIR, payload.get("banned_models"))
+        if has_claude_aliases:
+            trae_settings.set_claude_aliases(ACCOUNTS_DIR, next_claude_aliases)
+            reply["claude_aliases"] = claude_alias_mapping()
+            reply["claude_aliases_custom"] = next_claude_aliases is not None
         if "auto_degrade" in payload:
             raw_auto = payload.get("auto_degrade")
             if not isinstance(raw_auto, dict):
@@ -13237,6 +13309,72 @@ class Handler(BaseHTTPRequestHandler):
         return self._error(404, "unknown account endpoint",
                            "invalid_request_error")
 
+    def _claude_alias_models_response(self, query):
+        """Claude Desktop (custom-3p, providerId=gateway) discovery 的别名视图。
+
+        - id 为别名（sonnet-cnXX 等，过客户端 r2 白名单），display_name 为真实显示名；
+        - 只暴露 claude_alias_mapping() 中映射到当前 cn 独占模型的条目；
+        - 不按 model_availability 的瞬时池状态过滤（无就绪账号/冷却中时池可用性
+          为 False，若套用 filter_visible_models 会把发现列表清空）。是否启用
+          （enabled/status/selectable）与 catalog_only 仍严格过滤；
+        - 按别名前缀标注 anthropic_family_tier（sonnet/opus/haiku，客户端 Qli
+          认可的档位名）并为每个档位首条标 is_family_default，使客户端
+          shortnameIdentityOverrides() 能把 ANTHROPIC_DEFAULT_*_MODEL 指到别名。
+        """
+        mapping = claude_alias_mapping()
+        meta_by_key = {}
+        for mid, meta in claude_alias_cn_rows():
+            meta_by_key.setdefault(mid, meta)
+        seen_ids = set()
+        family_seen = set()
+        entries = []
+        for alias, real_key in mapping.items():
+            meta = meta_by_key.get(real_key)
+            if not isinstance(meta, dict):
+                continue
+            if (meta.get("enabled") is False or meta.get("status") is False
+                    or meta.get("selectable") is False or meta.get("catalog_only")):
+                continue
+            if alias in seen_ids:
+                continue
+            item = model_entry(real_key, meta, realm="cn")
+            display = item.get("display_name") or real_key
+            # 全局封禁按真实模型身份判；Key 白名单兼容填真实模型名或别名。
+            if (self._banned_model_error(real_key)
+                    or self._banned_model_error(display)):
+                continue
+            if (self._key_model_error(alias)
+                    and self._key_model_error(display)
+                    and self._key_model_error(real_key)):
+                continue
+            seen_ids.add(alias)
+            tier = alias.split("-", 1)[0].lower()
+            pool_available = bool(item.get("available"))
+            # 客户端 Jli/Gli 以 `${name}\n${anthropicFamilyTier}` 分组并给非首项打
+            # variantOf（选择器可能折叠）。把别名拼进显示名保证每行分组键唯一，
+            # 同时把真实显示名留在前面方便辨认。
+            label = "%s (%s)" % (display, alias)
+            item["id"] = alias
+            item["name"] = label
+            item["display_name"] = label
+            item["claude_alias"] = alias
+            item["aliases"] = [alias]
+            item["pool_available"] = pool_available
+            item["available"] = True
+            item["anthropic_family_tier"] = tier
+            item["is_family_default"] = tier not in family_seen
+            family_seen.add(tier)
+            entries.append(item)
+        return self._json(200, {
+            "object": "list",
+            "data": entries,
+            "realm": "cn",
+            "count": len(entries),
+            "has_more": False,
+            "claude_alias_view": True,
+            "available_count": sum(m.get("pool_available") for m in entries),
+        })
+
     def _handle_anthropic(self, path, payload):
         """Anthropic /v1/messages（task-78 接线；设计文档 .team/72-ANTHROPIC-BRIDGE-DESIGN.md §7）。
 
@@ -13255,6 +13393,25 @@ class Handler(BaseHTTPRequestHandler):
         ok, problem = trae_anthropic.validate_request(payload)
         if not ok:
             return self._error(400, problem, "invalid_request_error")
+        raw_model = payload.get("model")
+        alias_used = False
+        if trae_claude_alias.needs_local_reject(raw_model):
+            aliased_key = trae_claude_alias.lookup_alias(
+                raw_model, claude_alias_mapping())
+            if aliased_key:
+                # 同步改写 payload["model"]，下游 catalog_meta_for / precheck /
+                # open_upstream 全程看到真实 cn 上游 key，realm 自然判 cn。
+                payload = dict(payload)
+                payload["model"] = aliased_key
+                alias_used = True
+            else:
+                return self._error(
+                    400,
+                    "模型 %r 不是网关已配置的 Claude 兼容别名。claude* 及未注册的 "
+                    "sonnet-/opus-/haiku- 名称不会转发到上游（防止误落 intl）。"
+                    "请带 anthropic-version 头请求 /v1/models 获取可用别名，"
+                    "或直接填写真实 cn 模型名。" % str(raw_model or "")[:80],
+                    "invalid_request_error")
         model_hint = payload.get("model") or "auto"
         # 自动换区：未显式指定且未绑 Key 时，按模型归属决定出口
         req_realm = self._effective_realm(model_hint)
@@ -13289,7 +13446,14 @@ class Handler(BaseHTTPRequestHandler):
                 model = chat_req["model"]
                 model_key = trae_catalog.resolve_upstream_key(model, realm=req_realm)
                 self.degraded_from = "%s -> %s (%s)" % (_orig, model, _why)
-            blocked = self._model_precheck(chat_req.get("model"), req_realm)
+            if alias_used and raw_model:
+                blocked = self._model_precheck(
+                    chat_req.get("model"), req_realm,
+                    aliases=(str(raw_model),),
+                    key_models=(str(raw_model), chat_req.get("model")))
+            else:
+                blocked = self._model_precheck(
+                    chat_req.get("model"), req_realm)
             if blocked:
                 _st = int(getattr(self, "_precheck_status", 400) or 400)
                 return self._error(_st, blocked,
@@ -13408,7 +13572,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 chat_obj, account = aggregate_with_envelope_retry(
                     upstream, chat_req, session_key, req_realm, model,
-                    holder, account, session_scope=self._session_scope())
+                    holder, account, opener=opener,
+                    session_scope=self._session_scope())
             except TerminalProviderError as exc:
                 return self._terminal_provider_error(exc, model, t_start)
             except UpstreamStatus as exc:
