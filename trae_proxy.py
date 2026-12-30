@@ -8649,6 +8649,29 @@ def _is_transient_transport(exc):
     return False
 
 
+def _is_access_rejected_detail(detail):
+    """Upstream refused the *channel* (HTTP 403 + 4011 access_rejected).
+
+    Trae answers HTTP 403 with ``{"code":4011,"message":"access_rejected [U002]"}``
+    when the requested v5 agent_type channel is refused. The account itself is
+    healthy (its token still serves quota/refresh calls), so this must not be
+    treated as an authentication failure -- otherwise the account gets an auth
+    breaker and the whole realm pool is frozen for the breaker window.
+    """
+    text = str(detail or "").lower()
+    if not text.strip():
+        return False
+    if "access_rejected" in text or "access rejected" in text:
+        return True
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return False
+    if isinstance(obj, dict):
+        return str(obj.get("code") or "") == "4011"
+    return False
+
+
 def friendly_upstream_error(code, detail):
     """把上游错误转成对客户端可读的消息；瞬时故障给出重试指引。
 
@@ -8670,6 +8693,11 @@ def friendly_upstream_error(code, detail):
         return ("Trae 免费额度已用尽（4008 quota exceeded）：等待额度恢复或升级套餐；"
                 "这不是 4015 风控。上游详情：%s" % (detail[:240] or "(无详情)"),
                 "quota_exceeded")
+    if "access_rejected" in detail.lower() or "access rejected" in detail.lower():
+        return ("上游拒绝了当前推理通道（Trae 4011 access_rejected）："
+                "这是通道级拒绝而非账号失效，网关已自动改走另一条 v5 通道；"
+                "若仍失败说明两条通道都被拒，请稍后重试或切换模型。上游详情：%s"
+                % (detail[:240] or "(无详情)"), "invalid_request_error")
     if re.search(r"(?<!\d)1005(?!\d)", detail):
         return ("当前账号套餐不支持该模型（Trae 1005）：该模型需升级套餐后使用，"
                 "请切换其他模型或升级套餐；网关不会重试或冷却账号。上游详情：%s"
@@ -9234,7 +9262,12 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
                 try:
                     # Legacy urllib transport: parse a bounded, complete JSON body
                     # separately from the shorter diagnostic used for other errors.
-                    raw = exc.read(64 * 1024 + 1)
+                    # 传输层（trae_v5）可能已把 body 读走并缓存在 _trae_raw_body，
+                    # 此时二次 read() 会得到空串——必须优先用缓存，否则上游真实原因
+                    # （如 403 access_rejected）会被吞成 "upstream failed"。
+                    cached = getattr(exc, "_trae_raw_body", None)
+                    raw = (bytes(cached) if cached is not None
+                           else exc.read(64 * 1024 + 1))
                     detail = raw[:600].decode("utf-8", "replace")
                     if len(raw) <= 64 * 1024:
                         terminal = _terminal_provider_from_payload(_trae_json_or_none(raw))
@@ -9339,6 +9372,22 @@ def open_upstream(payload, session_key=None, target_realm=None, usage_ctx=None, 
             last_429_detail = detail
             continue
         if code in (401, 403):
+            # 上游「通道被拒」（403 + 4011 access_rejected）是**通道级**拒绝，
+            # 不是账号鉴权失败：账号 token 仍能取额度/刷新。把它按 403 鉴权失败
+            # 处理会触发 BREAKER_AUTH 熔断，把整个 cn 账号池冻住 5 分钟，
+            # 后续所有请求都变成误导性的 "no usable account"。
+            # 这里只记一次错误并换号，不冻结账号。
+            if _is_access_rejected_detail(detail):
+                account.note_error("HTTP %s upstream channel rejected: %s"
+                                   % (code, detail[:120]),
+                                   code=None, model=model, cooldown=0)
+                log("account %s rejected by upstream channel (HTTP %s access_rejected)"
+                    " - rotating without auth breaker" % (account.uid[:8], code),
+                    level="WARN", tag="chat")
+                if session_key and POOL:
+                    POOL.affinity.unbind(session_key)
+                last_code, last_detail = code, detail
+                continue
             dead = trae_accounts.session_dead(detail)
             account.note_error("HTTP %s: %s" % (code, detail[:120]),
                                code=code, model=model,

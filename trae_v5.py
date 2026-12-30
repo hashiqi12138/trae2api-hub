@@ -120,6 +120,58 @@ def _remember_v5_agent_type(model_key, agent_type):
             _V5_AGENT_TYPE_CACHE[key] = agent_type
 
 
+#: 上游对某条 v5 通道整体拒绝时返回 HTTP 403 + 业务码 4011，响应体形如
+#:   {"code":4011,"message":"access_rejected [U002]"}
+#: 这不是账号失效（token 仍能取额度/刷新），而是**通道**被上游拒收：
+#: 同一账号换另一条 agent_type 通道即可正常返回 200。
+_ACCESS_REJECTED_CODES = frozenset(("4011",))
+_ACCESS_REJECTED_MARKERS = ("access_rejected", "access rejected")
+
+
+def is_access_rejected_error(probe):
+    """Return True when an upstream 403 body means the *channel* was rejected.
+
+    Accepts a raw body (bytes/str) or a JSON object; the Trae v5 endpoint answers
+    HTTP 403 with ``{"code":4011,"message":"access_rejected [U002]"}`` when the
+    requested agent_type channel is refused. Such a refusal is channel-scoped,
+    not account-scoped: the same account on another channel still answers 200.
+    """
+    if probe is None:
+        return False
+    if isinstance(probe, (bytes, bytearray)):
+        text = bytes(probe)[:4096].decode("utf-8", "replace")
+    elif isinstance(probe, dict):
+        text = "%s %s" % (probe.get("code"), probe.get("message"))
+    else:
+        text = str(probe)[:4096]
+    low = text.lower()
+    if not low.strip():
+        return False
+    if any(marker in low for marker in _ACCESS_REJECTED_MARKERS):
+        return True
+    code = None
+    if isinstance(probe, dict):
+        code = probe.get("code")
+    else:
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                code = obj.get("code")
+        except Exception:
+            code = None
+    return str(code) in _ACCESS_REJECTED_CODES
+
+
+def fallback_agent_type(agent_type):
+    """The other v5 channel to try when the current one is access-rejected."""
+    cur = str(agent_type or "").strip()
+    if cur == "solo_agent_lite":
+        return "solo_agent_remote"
+    if cur == "solo_agent_remote":
+        return "solo_agent_lite"
+    return ""
+
+
 _HISTORICAL_IMAGE_TEXT = "[历史图片未重新附上]"
 _IMAGE_LABEL_PLACEHOLDER = "[image]"
 
@@ -1985,6 +2037,41 @@ def open_v5_chat(account, payload, model_key, display_name=None, session_key=Non
             exc.code == 403
             and ("5100013" in err_probe or "context scope" in err_probe.lower())
         )
+        # Channel-level refusal (HTTP 403 + 4011 access_rejected): the account
+        # is fine, the *channel* was refused. Retry once on the other v5
+        # channel before giving the account up (issue: upstream refused
+        # solo_agent_lite for every CN account while solo_agent_remote kept
+        # answering 200). The winning channel is cached so later requests go
+        # straight there.
+        if exc.code == 403 and is_access_rejected_error(err_probe):
+            cur_agent = ((body.get("run_context") or {}).get("agent") or {}).get("agent_type")
+            alt_agent = fallback_agent_type(cur_agent)
+            if alt_agent:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                body2c, state2c, full2c, meta2c = build_v5_request(
+                    account, payload, model_key,
+                    display_name=display_name, session_key=session_key,
+                    store=used_store, force_fresh=True,
+                    agent_type_override=alt_agent,
+                    remote_agent_models=remote_agent_models,
+                    use_max_mode=use_max_mode,
+                )
+                if before_send is not None:
+                    before_send(body2c)
+                headers2c = build_v5_headers(account, client_meta=client_meta)
+                data2c = _encode_json_body(body2c)
+                req2c = urllib.request.Request(V5_GENERATE_URL, data=data2c,
+                                              headers=headers2c, method="POST")
+                raw2c = urllib.request.urlopen(req2c, timeout=timeout)
+                _remember_v5_agent_type(model_key, alt_agent)
+                return V5StreamResponse(
+                    raw2c, state2c, full2c, meta2c.get("turn_count", 0),
+                    store=used_store, account=account, client_meta=client_meta,
+                    timeout=timeout, emu_tools=meta2c.get("emu_tools", False),
+                )
         if (
             (exc.code in _V5_STALE_RETRY_CODES or is_ctx_scope_403)
             and meta.get("mode") in ("tool_results", "user_followup")
